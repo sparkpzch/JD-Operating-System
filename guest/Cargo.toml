@@ -1,0 +1,7 @@
+[package]
+name = "jdos"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+panic = "abort" # Needed for bare-metal

@@ -1,0 +1,16 @@
+{
+  "dirs": [
+    "/",
+    "/bin",
+    "/etc",
+    "/home",
+    "/home/jdos",
+    "/home/jdos/Desktop",
+    "/home/jdos/Documents",
+    "/tmp"
+  ],
+  "files": {
+    "/home/jdos/readme.txt": "Welcome to JDOS. This is your home partition.",
+    "/etc/os-release": "NAME=JDOS\nVERSION=0.1.0\nID=jdos"
+  }
+}

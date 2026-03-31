@@ -1,0 +1,61 @@
+# Operating System Information
+
+- Registers: 8 general-purpose 32-bit
+- Host VM memory size: 64 MB (0x4000000)
+- Framebuffer:
+  - Base offset: 0x100000
+  - Default resolution: 1920x1080
+  - Pixel format: ARGB8888 (4 bytes per pixel)
+  - Size at default resolution: 8,294,400 bytes
+  - Retina compatibility: high pixel resolutions are auto-downscaled to fit host window bounds while preserving internal render resolution (up to 1920x1080 standard cap, 1512x982 for large retina modes)
+- MMIO region:
+  - Keyboard offset: Map dynamically based on MEMORY_SIZE (-0x100)
+  - Keyboard layout: byte 0 = ASCII, byte 1 = key-down flag
+  - System info offset: Map dynamically based on MEMORY_SIZE (-0x80)
+  - System info byte 0 = simulated CPU load (0-99)
+- Boot flow:
+  - Splash screen displays JDOS for 3 seconds
+  - Splash uses a minimal macOS-like progress bar without loading text
+  - Main screen transitions to a terminal-style UI (not a black screen)
+- Main screen design:
+  - Modern dark glass-like terminal shell with vertical left tabs
+  - Window-style terminal panel with sidebar navigation and compact status chips
+  - Persistent prompt: user:path$ (Unix-style)
+  - Keyboard shortcuts: Up/Down arrow navigate command history
+  - Mouse support:
+    - Click prompt line to place the caret at a character position
+    - Scroll wheel to browse terminal scrollback history
+    - Click CFG icon to open/close settings
+    - Click sliders in settings panel to adjust font scale and letter spacing
+  - Input behavior: lowercase by default, Shift for uppercase and symbols
+  - UI font: JetBrains Mono (loaded from common macOS paths or local assets/fonts/JetBrainsMono-Regular.ttf)
+  - Retina behavior: text and caret auto-scale with HiDPI downscaling to stay readable
+  - Settings access: bottom-left CFG icon (mouse click)
+  - Smooth UI motion: settings panel uses eased slide-in/slide-out animation
+- Home partition:
+  - Mounted at /home/jdos
+  - Initial folders: /home/jdos/Desktop and /home/jdos/Documents
+  - Initial file: /home/jdos/readme.txt
+  - Persistent across app restarts
+  - Backed by state file: .jdos_home_partition.json
+- Unix-like command set:
+  - Built-in: HELP, MAN, INFO, STATUS, ABOUT, VERSION, CLEAR
+  - Identity: WHOAMI, UNAME, HOME, DATE
+  - Filesystem: PWD, LS, CD, MKDIR, TOUCH, CAT, WRITE, RM, CP, MV
+  - Display: RESOLUTION <set/add/remove/list/reset> <WxH>
+  - UI: SETTINGS command is deprecated (use CFG icon)
+  - Game: DOOM run (real rust-doom process from third_party/rust-doom)
+  - Notes:
+    - This is a virtual in-memory shell environment, not full macOS command parity
+    - RM protects /, /home, and /home/jdos from deletion
+    - RESOLUTION set requires the mode to exist in the internal resolution list
+    - RESOLUTION reset restores default modes and keeps the current active resolution available
+    - RESOLUTION set also persists as startup default for the next app launch
+    - Default list includes common Mac modes (for example 1440x900, 2560x1600, 3024x1964, 3456x2234, 5120x2880)
+    - CFG icon opens typography overlay; Up/Down adjusts font size and Left/Right adjusts letter spacing
+    - Typography settings persist to .jdos_display_settings.json and restore on next launch
+    - DOOM run launches the third-party rust-doom binary only (the old internal JDOS DOOM renderer is removed)
+    - After launch, JDOS performs a handoff and closes its own window so rust-doom becomes the active game window
+    - DOOM run auto-downloads a shareware doom1.wad fallback into third_party/rust-doom if no IWAD is found
+    - You can override IWAD path with environment variable DOOM_WAD
+    - DOOM subprocess stdio is detached, so logs do not print into VS Code terminal; status is shown in JDOS terminal
