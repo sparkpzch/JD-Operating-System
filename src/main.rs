@@ -16,6 +16,8 @@ const SYS_INFO_OFFSET: usize = MEMORY_SIZE - 0x80; // System status MMIO region
 const DEFAULT_WIDTH: usize = 1920;
 const DEFAULT_HEIGHT: usize = 1080;
 const SPLASH_DURATION: Duration = Duration::from_secs(3);
+const CPU_USAGE_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const JDOS_TARGET_FPS: f32 = 60.0;
 const MAX_TERMINAL_HISTORY: usize = 120;
 const MAX_INPUT_LEN: usize = 96;
 const MAX_HOST_WINDOW_WIDTH_STD: usize = 1920;
@@ -29,9 +31,14 @@ const UI_LETTER_SPACING_DEFAULT: i32 = -1;
 const UI_LETTER_SPACING_MIN: i32 = -3;
 const UI_LETTER_SPACING_MAX: i32 = 8;
 const UI_SETTINGS_ANIM_EASING: f32 = 0.20;
+const FILE_BROWSER_ROW_HEIGHT: usize = 28;
 const REAL_DOOM_DIR: &str = "rust-doom";
 const DOOM_SHAREWARE_WAD_URL: &str =
     "http://distro.ibiblio.org/pub/linux/distributions/slitaz/sources/packages/d/doom1.wad";
+#[cfg(target_os = "macos")]
+const DOOM_DEFAULT_RESOLUTION: (usize, usize) = (1280, 720);
+#[cfg(not(target_os = "macos"))]
+const DOOM_DEFAULT_RESOLUTION: (usize, usize) = (1920, 1080);
 const JETBRAINS_FONT_PATHS: [&str; 6] = [
     "/Users/pjirawat/Downloads/_VSCode/jd_os_vm/JetBrainsMono-Regular.ttf",
     "assets/fonts/JetBrainsMono-Regular.ttf",
@@ -59,6 +66,151 @@ enum ShellAction {
     Shutdown,
     Restart,
     RunAndSuspend(std::process::Child),
+}
+
+#[derive(Clone)]
+struct JdosMetrics {
+    cpu_percent: u8,
+    cpu_active_cores: usize,
+    cpu_total_cores: usize,
+    ram_used_bytes: u64,
+    ram_total_bytes: u64,
+}
+
+impl JdosMetrics {
+    fn ram_percent(&self) -> u8 {
+        if self.ram_total_bytes == 0 {
+            0
+        } else {
+            ((self.ram_used_bytes as f64 / self.ram_total_bytes as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8
+        }
+    }
+}
+
+fn bytes_to_gib(bytes: u64) -> f32 {
+    bytes as f32 / (1024.0 * 1024.0 * 1024.0)
+}
+
+fn average_duration(total: Duration, samples: u32) -> Duration {
+    if samples == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64(total.as_secs_f64() / samples as f64)
+    }
+}
+
+fn jdos_cpu_percent_from_busy_frame(avg_busy_frame: Duration) -> u8 {
+    let frame_budget_ms = 1000.0 / JDOS_TARGET_FPS;
+    let busy_ms = avg_busy_frame.as_secs_f32() * 1000.0;
+    ((busy_ms / frame_budget_ms) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8
+}
+
+fn estimate_terminal_heap_bytes(terminal: &TerminalState) -> u64 {
+    let mut bytes = 0u64;
+
+    bytes += terminal.input.len() as u64;
+    bytes += terminal.user.len() as u64;
+    bytes += terminal.cwd.len() as u64;
+    bytes += terminal.home.len() as u64;
+    bytes += terminal.default_editor.len() as u64;
+
+    for line in &terminal.lines {
+        bytes += line.len() as u64;
+    }
+    for cmd in &terminal.command_history {
+        bytes += cmd.len() as u64;
+    }
+    for dir in &terminal.fs.dirs {
+        bytes += dir.len() as u64;
+    }
+    for (path, contents) in &terminal.fs.files {
+        bytes += (path.len() + contents.len()) as u64;
+    }
+    if let Some(vim) = &terminal.vim {
+        bytes += (vim.file_path.len() + vim.buffer.len()) as u64;
+    }
+
+    bytes
+}
+
+fn estimate_jdos_ram_usage_bytes(
+    terminal: &TerminalState,
+    display_width: usize,
+    display_height: usize,
+    guest_program_len: usize,
+) -> u64 {
+    let framebuffer_bytes = display_width
+        .checked_mul(display_height)
+        .and_then(|px| px.checked_mul(4))
+        .unwrap_or(0) as u64;
+    let code_bytes = guest_program_len as u64;
+    let mmio_bytes = (MEMORY_SIZE - KBD_OFFSET) as u64;
+    let terminal_heap_bytes = estimate_terminal_heap_bytes(terminal);
+    let runtime_overhead_bytes = 512 * 1024u64;
+
+    (framebuffer_bytes
+        + code_bytes
+        + mmio_bytes
+        + terminal_heap_bytes
+        + runtime_overhead_bytes)
+        .min(MEMORY_SIZE as u64)
+}
+
+fn sample_jdos_metrics(
+    cpu_percent: u8,
+    terminal: &TerminalState,
+    display_width: usize,
+    display_height: usize,
+    guest_program_len: usize,
+) -> JdosMetrics {
+    let ram_total_bytes = MEMORY_SIZE as u64;
+    let ram_used_bytes = estimate_jdos_ram_usage_bytes(
+        terminal,
+        display_width,
+        display_height,
+        guest_program_len,
+    );
+
+    JdosMetrics {
+        cpu_percent,
+        cpu_active_cores: if cpu_percent >= 1 { 1 } else { 0 },
+        cpu_total_cores: 1,
+        ram_used_bytes,
+        ram_total_bytes,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Term,
+    System,
+    Files,
+}
+
+impl SidebarTab {
+    fn all() -> [Self; 3] {
+        [Self::Term, Self::System, Self::Files]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Term => "TERM",
+            Self::System => "SYSTEM",
+            Self::Files => "FILES",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Term => "JDOS Terminal",
+            Self::System => "JDOS System",
+            Self::Files => "JDOS Files",
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -383,6 +535,7 @@ struct TerminalState {
     current_resolution: (usize, usize),
     ui_font_scale_percent: usize,
     ui_letter_spacing: i32,
+    active_tab: SidebarTab,
     ui_settings_open: bool,
     ui_settings_anim: f32,
     default_editor: String,
@@ -420,6 +573,7 @@ impl TerminalState {
             current_resolution,
             ui_font_scale_percent: display_settings.ui_font_scale_percent,
             ui_letter_spacing: display_settings.ui_letter_spacing,
+            active_tab: SidebarTab::Term,
             ui_settings_open: false,
             ui_settings_anim: 0.0,
             default_editor: "vim".to_string(),
@@ -653,6 +807,33 @@ fn download_shareware_wad(doom_dir: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+fn doom_launch_resolution() -> (usize, usize) {
+    if let Ok(raw) = std::env::var("JDOS_DOOM_RESOLUTION") {
+        if let Some((w, h)) = parse_resolution(&raw) {
+            return (w, h);
+        }
+    }
+    DOOM_DEFAULT_RESOLUTION
+}
+
+#[cfg(target_os = "macos")]
+fn focus_process_on_macos(pid: u32) {
+    let script = format!(
+        "tell application \"System Events\" to set frontmost of (first process whose unix id is {}) to true",
+        pid
+    );
+    let _ = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn focus_process_on_macos(_pid: u32) {}
+
 fn launch_real_doom() -> Result<(std::process::Child, String), String> {
     let doom_dir = fs::canonicalize(Path::new(REAL_DOOM_DIR)).map_err(|e| {
         format!(
@@ -668,7 +849,8 @@ fn launch_real_doom() -> Result<(std::process::Child, String), String> {
     }
 
     let doom_bin = doom_dir.join("target/release/rs_doom");
-    if !doom_bin.is_file() {
+    let should_build = cfg!(target_os = "macos") || !doom_bin.is_file();
+    if should_build {
         let build_status = Command::new("cargo")
             .current_dir(&doom_dir)
             .arg("build")
@@ -705,7 +887,8 @@ fn launch_real_doom() -> Result<(std::process::Child, String), String> {
     let wad_path = fs::canonicalize(&wad_path)
         .map_err(|e| format!("failed to resolve IWAD path {}: {}", wad_path.display(), e))?;
 
-    let launch_res = resolution_to_string(1920, 1080);
+    let (doom_w, doom_h) = doom_launch_resolution();
+    let launch_res = resolution_to_string(doom_w, doom_h);
 
     let child = Command::new(&doom_bin)
         .current_dir(&doom_dir)
@@ -719,12 +902,14 @@ fn launch_real_doom() -> Result<(std::process::Child, String), String> {
         .spawn()
         .map_err(|e| format!("failed to start rust-doom binary {}: {}", doom_bin.display(), e))?;
 
+    let child_id = child.id();
+    focus_process_on_macos(child_id);
+
     let wad_label = wad_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("custom.wad");
     if auto_downloaded {
-        let child_id = child.id();
         Ok((child, format!(
             "Downloaded shareware IWAD and launched real DOOM (pid {}) using {} at {}",
             child_id,
@@ -732,7 +917,6 @@ fn launch_real_doom() -> Result<(std::process::Child, String), String> {
             launch_res
         )))
     } else {
-        let child_id = child.id();
         Ok((child, format!(
             "Launching real DOOM (pid {}) using {} at {}",
             child_id,
@@ -786,9 +970,142 @@ fn terminal_panel_rect(width: usize, height: usize) -> (usize, usize, usize, usi
     (panel_x, panel_y, panel_w, panel_h)
 }
 
+#[derive(Clone, Copy)]
+struct TerminalLayout {
+    panel_x: usize,
+    panel_y: usize,
+    panel_w: usize,
+    panel_h: usize,
+    sidebar_w: usize,
+    content_x: usize,
+    content_w: usize,
+    body_x: usize,
+    body_y: usize,
+    body_w: usize,
+    body_h: usize,
+    prompt_y: usize,
+    prompt_h: usize,
+}
+
+fn terminal_layout(width: usize, height: usize, font_scale_percent: usize) -> TerminalLayout {
+    let (panel_x, panel_y, panel_w, panel_h) = terminal_panel_rect(width, height);
+    let sidebar_w = panel_w.clamp(88, 108);
+    let content_x = panel_x + sidebar_w + 10;
+    let content_w = panel_w.saturating_sub(sidebar_w + 20);
+    let body_x = content_x + 12;
+    let body_y = panel_y + 64;
+
+    let prompt_effective_scale = effective_text_pixel_scale(2, width, height, font_scale_percent);
+    let prompt_h = (8 * prompt_effective_scale) + 16;
+    let prompt_y = panel_y + panel_h.saturating_sub(prompt_h + 14);
+    let body_w = content_w.saturating_sub(24);
+    let body_h = prompt_y.saturating_sub(body_y + 10);
+
+    TerminalLayout {
+        panel_x,
+        panel_y,
+        panel_w,
+        panel_h,
+        sidebar_w,
+        content_x,
+        content_w,
+        body_x,
+        body_y,
+        body_w,
+        body_h,
+        prompt_y,
+        prompt_h,
+    }
+}
+
+fn terminal_sidebar_tab_rect(layout: &TerminalLayout, index: usize) -> (usize, usize, usize, usize) {
+    (
+        layout.panel_x + 10,
+        layout.panel_y + 78 + (index * 52),
+        layout.sidebar_w.saturating_sub(20),
+        38,
+    )
+}
+
+fn terminal_system_button_rect(
+    layout: &TerminalLayout,
+    width: usize,
+    height: usize,
+    index: usize,
+) -> (usize, usize, usize, usize) {
+    let ui_scale = terminal_button_scale(width, height);
+    let button_gap = 12 + (ui_scale.saturating_sub(1) * 5);
+    let button_h = 34 + (ui_scale.saturating_sub(1) * 14);
+    let button_w = (layout
+        .body_w
+        .saturating_sub(button_gap.saturating_mul(4))
+        / 3)
+        .max(1);
+    let button_x = layout.body_x + button_gap + (index * (button_w + button_gap));
+    let button_y = layout
+        .body_y
+        .saturating_add(layout.body_h.saturating_sub(button_h + button_gap));
+    (button_x, button_y, button_w, button_h)
+}
+
+fn terminal_files_up_rect(layout: &TerminalLayout, width: usize, height: usize) -> (usize, usize, usize, usize) {
+    let ui_scale = terminal_button_scale(width, height);
+    let up_w = 84 + (ui_scale.saturating_sub(1) * 24);
+    let up_h = 26 + (ui_scale.saturating_sub(1) * 10);
+    (layout.body_x + 14, layout.body_y + 44, up_w, up_h)
+}
+
+fn terminal_files_row_height(width: usize, height: usize) -> usize {
+    FILE_BROWSER_ROW_HEIGHT + (terminal_button_scale(width, height).saturating_sub(1) * 12)
+}
+
+fn terminal_files_list_rect(
+    layout: &TerminalLayout,
+    width: usize,
+    height: usize,
+) -> (usize, usize, usize, usize) {
+    let (_, up_y, _, up_h) = terminal_files_up_rect(layout, width, height);
+    let list_x = layout.body_x + 14;
+    let list_y = up_y + up_h + 12;
+    let list_w = layout.body_w.saturating_sub(28);
+    let consumed_h = list_y.saturating_sub(layout.body_y) + 44;
+    let list_h = layout.body_h.saturating_sub(consumed_h).max(56);
+    (list_x, list_y, list_w, list_h)
+}
+
+fn terminal_files_row_rect(
+    layout: &TerminalLayout,
+    width: usize,
+    height: usize,
+    row_index: usize,
+) -> (usize, usize, usize, usize) {
+    let (list_x, list_y, list_w, _list_h) = terminal_files_list_rect(layout, width, height);
+    let row_h = terminal_files_row_height(width, height);
+    let row_y = list_y + (row_index * row_h);
+    (
+        list_x,
+        row_y,
+        list_w,
+        row_h.saturating_sub(2),
+    )
+}
+
+fn terminal_files_max_rows(layout: &TerminalLayout, width: usize, height: usize) -> usize {
+    let (_x, _y, _w, list_h) = terminal_files_list_rect(layout, width, height);
+    (list_h / terminal_files_row_height(width, height)).max(1)
+}
+
 fn terminal_settings_icon_rect(width: usize, height: usize) -> (usize, usize, usize, usize) {
+    let ui_scale = terminal_button_scale(width, height);
     let (panel_x, panel_y, _panel_w, panel_h) = terminal_panel_rect(width, height);
-    (panel_x + 14, panel_y + panel_h.saturating_sub(52), 56, 34)
+    let icon_w = 56 + (ui_scale.saturating_sub(1) * 24);
+    let icon_h = 34 + (ui_scale.saturating_sub(1) * 14);
+    (
+        panel_x + 14,
+        panel_y + panel_h.saturating_sub(icon_h + 14),
+        icon_w,
+        icon_h,
+    )
 }
 
 fn terminal_settings_overlay_rect(
@@ -796,13 +1113,29 @@ fn terminal_settings_overlay_rect(
     height: usize,
     anim_progress: f32,
 ) -> (usize, usize, usize, usize) {
+    let ui_scale = terminal_button_scale(width, height);
     let (panel_x, panel_y, panel_w, _panel_h) = terminal_panel_rect(width, height);
     let overlay_w = panel_w.min(760);
-    let overlay_h = 236;
+    let overlay_h = 236 + (ui_scale.saturating_sub(1) * 44);
     let overlay_x = panel_x + (panel_w.saturating_sub(overlay_w)) / 2;
     let slide_offset = ((1.0 - anim_progress.clamp(0.0, 1.0)) * 28.0) as usize;
-    let overlay_y = panel_y + 94 + slide_offset;
+    let overlay_y = panel_y + 94 + (ui_scale.saturating_sub(1) * 8) + slide_offset;
     (overlay_x, overlay_y, overlay_w, overlay_h)
+}
+
+fn terminal_settings_close_rect(
+    width: usize,
+    height: usize,
+    overlay_x: usize,
+    overlay_y: usize,
+    overlay_w: usize,
+) -> (usize, usize, usize, usize) {
+    let ui_scale = terminal_button_scale(width, height);
+    let close_w = 22 + (ui_scale.saturating_sub(1) * 8);
+    let close_h = 18 + (ui_scale.saturating_sub(1) * 6);
+    let close_x = overlay_x + overlay_w.saturating_sub(close_w + 10);
+    let close_y = overlay_y + 8;
+    (close_x, close_y, close_w, close_h)
 }
 
 fn point_in_rect(px: usize, py: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
@@ -903,7 +1236,7 @@ fn execute_command(
     terminal: &mut TerminalState,
     command: &str,
     cycles: usize,
-    load: u8,
+    jdos_metrics: &JdosMetrics,
 ) -> ShellAction {
     let line = command.trim();
     if line.is_empty() {
@@ -925,7 +1258,9 @@ fn execute_command(
             push_terminal_line(terminal, "Unix-like: PWD LS CD MKDIR TOUCH CAT WRITE RM CP MV");
             push_terminal_line(terminal, "Identity: WHOAMI UNAME HOME DATE");
             push_terminal_line(terminal, "Display: RESOLUTION <set/add/remove/list/reset> <WxH>");
+            push_terminal_line(terminal, "UI: click TERM/SYSTEM/FILES sidebar tabs to switch views");
             push_terminal_line(terminal, "UI: click bottom-left CFG icon for font settings");
+            push_terminal_line(terminal, "FILES tab: click a folder to enter it, click a file to prepare CAT");
             push_terminal_line(terminal, "Power: SHUTDOWN RESTART");
             push_terminal_line(terminal, "Game: DOOM run (third-party rust-doom)");
             push_terminal_line(terminal, "Editor: EDIT <file> (default vim), VIM <file>");
@@ -954,7 +1289,25 @@ fn execute_command(
             push_terminal_line(terminal, &format!("MMIO: KBD {:#X} | SYS {:#X}", KBD_OFFSET, SYS_INFO_OFFSET));
         }
         "status" => {
-            push_terminal_line(terminal, format!("CPU Load: {:02}% | Cycles: {}", load, cycles));
+            push_terminal_line(
+                terminal,
+                format!(
+                    "CPU: {:02}% | Active Cores: {}/{} | Cycles: {}",
+                    jdos_metrics.cpu_percent,
+                    jdos_metrics.cpu_active_cores,
+                    jdos_metrics.cpu_total_cores,
+                    cycles
+                ),
+            );
+            push_terminal_line(
+                terminal,
+                format!(
+                    "RAM: {:.1}/{:.1} GiB ({}%)",
+                    bytes_to_gib(jdos_metrics.ram_used_bytes),
+                    bytes_to_gib(jdos_metrics.ram_total_bytes),
+                    jdos_metrics.ram_percent()
+                ),
+            );
         }
         "about" => {
             push_terminal_line(terminal, "JDOS VM - custom ISA monitor and Unix-like shell");
@@ -1276,11 +1629,11 @@ fn execute_command(
                             push_terminal_line(terminal, msg);
                             push_terminal_line(
                                 terminal,
-                                "Launching third-party rust-doom and handing off Window...",
+                                "Launching third-party rust-doom in a separate window...",
                             );
                             push_terminal_line(
                                 terminal,
-                                "OS suspended memory and buffer to allow game to take over.",
+                                "If it appears hidden, use Cmd+Tab and select Rusty Doom.",
                             );
                             return ShellAction::RunAndSuspend(child);
                         }
@@ -1300,6 +1653,30 @@ fn execute_command(
     }
 
     ShellAction::None
+}
+
+fn apply_shell_action(
+    action: ShellAction,
+    pending_resolution: &mut Option<(usize, usize)>,
+    pending_shutdown: &mut bool,
+    pending_restart: &mut bool,
+    pending_suspend: &mut Option<std::process::Child>,
+) {
+    match action {
+        ShellAction::SetResolution(w, h) => {
+            *pending_resolution = Some((w, h));
+        }
+        ShellAction::Shutdown => {
+            *pending_shutdown = true;
+        }
+        ShellAction::Restart => {
+            *pending_restart = true;
+        }
+        ShellAction::RunAndSuspend(child) => {
+            *pending_suspend = Some(child);
+        }
+        ShellAction::None => {}
+    }
 }
 
 fn fill_framebuffer(memory: &mut [u8], width: usize, height: usize, argb: u32) {
@@ -1358,6 +1735,146 @@ fn draw_rect(
     }
 }
 
+fn set_pixel_argb(
+    memory: &mut [u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    argb: u32,
+) {
+    if x >= width || y >= height {
+        return;
+    }
+    let idx = FB_OFFSET + ((y * width + x) * 4);
+    if idx + 3 >= memory.len() {
+        return;
+    }
+
+    memory[idx] = ((argb >> 24) & 0xFF) as u8;
+    memory[idx + 1] = ((argb >> 16) & 0xFF) as u8;
+    memory[idx + 2] = ((argb >> 8) & 0xFF) as u8;
+    memory[idx + 3] = (argb & 0xFF) as u8;
+}
+
+fn draw_rounded_rect(
+    memory: &mut [u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    radius: usize,
+    argb: u32,
+) {
+    let x_end = x.saturating_add(w).min(width);
+    let y_end = y.saturating_add(h).min(height);
+    if x_end <= x || y_end <= y {
+        return;
+    }
+
+    let draw_w = x_end - x;
+    let draw_h = y_end - y;
+    let radius = radius.min(draw_w / 2).min(draw_h / 2);
+    if radius == 0 {
+        draw_rect(memory, width, height, x, y, draw_w, draw_h, argb);
+        return;
+    }
+
+    let mid_w = draw_w.saturating_sub(radius * 2);
+    if mid_w > 0 {
+        draw_rect(memory, width, height, x + radius, y, mid_w, draw_h, argb);
+    }
+
+    let mid_h = draw_h.saturating_sub(radius * 2);
+    if mid_h > 0 {
+        draw_rect(memory, width, height, x, y + radius, draw_w, mid_h, argb);
+    }
+
+    let rr = (radius as i32) * (radius as i32);
+    for yy in 0..radius {
+        for xx in 0..radius {
+            let dx = radius as i32 - 1 - xx as i32;
+            let dy = radius as i32 - 1 - yy as i32;
+            if dx * dx + dy * dy <= rr {
+                set_pixel_argb(memory, width, height, x + xx, y + yy, argb);
+                set_pixel_argb(memory, width, height, x + draw_w - radius + xx, y + yy, argb);
+                set_pixel_argb(memory, width, height, x + xx, y + draw_h - radius + yy, argb);
+                set_pixel_argb(
+                    memory,
+                    width,
+                    height,
+                    x + draw_w - radius + xx,
+                    y + draw_h - radius + yy,
+                    argb,
+                );
+            }
+        }
+    }
+}
+
+fn adjust_argb_rgb(argb: u32, delta: i16) -> u32 {
+    let a = (argb >> 24) & 0xFF;
+    let r = ((argb >> 16) & 0xFF) as i16;
+    let g = ((argb >> 8) & 0xFF) as i16;
+    let b = (argb & 0xFF) as i16;
+
+    let nr = (r + delta).clamp(0, 255) as u32;
+    let ng = (g + delta).clamp(0, 255) as u32;
+    let nb = (b + delta).clamp(0, 255) as u32;
+    (a << 24) | (nr << 16) | (ng << 8) | nb
+}
+
+fn draw_apple_button(
+    memory: &mut [u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    base_argb: u32,
+    border_argb: u32,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    let radius = (h / 2).clamp(6, 16);
+    draw_rounded_rect(memory, width, height, x, y, w, h, radius, border_argb);
+    if w <= 2 || h <= 2 {
+        return;
+    }
+
+    draw_rounded_rect(
+        memory,
+        width,
+        height,
+        x + 1,
+        y + 1,
+        w.saturating_sub(2),
+        h.saturating_sub(2),
+        radius.saturating_sub(1),
+        base_argb,
+    );
+
+    let gloss_h = (h.saturating_sub(2) / 2).max(4);
+    if gloss_h > 2 {
+        draw_rounded_rect(
+            memory,
+            width,
+            height,
+            x + 1,
+            y + 1,
+            w.saturating_sub(2),
+            gloss_h,
+            radius.saturating_sub(1),
+            adjust_argb_rgb(base_argb, 18),
+        );
+    }
+}
+
 fn wrap_line(line: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 {
         return Vec::new();
@@ -1380,6 +1897,22 @@ fn wrap_line(line: &str, max_chars: usize) -> Vec<String> {
 fn ui_text_scale_factor(width: usize, height: usize) -> usize {
     let (_, _, scale) = host_window_config(width, height);
     scale.max(1)
+}
+
+fn terminal_button_scale(width: usize, height: usize) -> usize {
+    ui_text_scale_factor(width, height).clamp(1, 3)
+}
+
+fn button_label_scale(width: usize, height: usize) -> usize {
+    if terminal_button_scale(width, height) > 1 {
+        2
+    } else {
+        1
+    }
+}
+
+fn text_pixel_height(scale: usize, width: usize, height: usize, font_scale_percent: usize) -> usize {
+    8 * effective_text_pixel_scale(scale, width, height, font_scale_percent)
 }
 
 fn effective_text_pixel_scale(
@@ -1668,6 +2201,7 @@ fn draw_terminal_screen(
     height: usize,
     cycles: usize,
     header_load_progress: u8,
+    jdos_metrics: &JdosMetrics,
     terminal: &TerminalState,
 ) {
     let bg = 0xFF08_0F_14;
@@ -1692,10 +2226,14 @@ fn draw_terminal_screen(
         120 - pulse_phase
     };
 
-    let (panel_x, panel_y, panel_w, panel_h) = terminal_panel_rect(width, height);
-    let sidebar_w = panel_w.clamp(88, 108);
-    let content_x = panel_x + sidebar_w + 10;
-    let content_w = panel_w.saturating_sub(sidebar_w + 20);
+    let layout = terminal_layout(width, height, font_scale_percent);
+    let panel_x = layout.panel_x;
+    let panel_y = layout.panel_y;
+    let panel_w = layout.panel_w;
+    let panel_h = layout.panel_h;
+    let sidebar_w = layout.sidebar_w;
+    let content_x = layout.content_x;
+    let content_w = layout.content_w;
 
     fill_framebuffer(memory, width, height, bg);
     draw_rect(memory, width, height, 0, 0, width, height / 2, bg_top);
@@ -1730,20 +2268,21 @@ fn draw_terminal_screen(
         letter_spacing,
     );
 
-    for (index, label) in ["TERM", "SYSTEM", "FILES"].iter().enumerate() {
-        let tab_y = panel_y + 78 + (index * 52);
-        let is_active = index == 0;
+    for (index, tab) in SidebarTab::all().iter().enumerate() {
+        let (tab_x, tab_y, tab_w, tab_h) = terminal_sidebar_tab_rect(&layout, index);
+        let is_active = *tab == terminal.active_tab;
         let tab_bg = if is_active { 0xFF19_2B_38 } else { 0xFF12_1A_24 };
         let tab_text = if is_active { text } else { dim };
-        draw_rect(
+        draw_apple_button(
             memory,
             width,
             height,
-            panel_x + 10,
+            tab_x,
             tab_y,
-            sidebar_w.saturating_sub(20),
-            38,
+            tab_w,
+            tab_h,
             tab_bg,
+            adjust_argb_rgb(tab_bg, -18),
         );
         if is_active {
             let indicator_h = 12 + (pulse / 7);
@@ -1751,7 +2290,7 @@ fn draw_terminal_screen(
                 memory,
                 width,
                 height,
-                panel_x + 10,
+                tab_x,
                 tab_y + 13,
                 4,
                 indicator_h,
@@ -1762,9 +2301,9 @@ fn draw_terminal_screen(
             memory,
             width,
             height,
-            label,
-            panel_x + 20,
-            tab_y + 11,
+            tab.label(),
+            tab_x + 12,
+            tab_y + (tab_h.saturating_sub(16)) / 2,
             2,
             tab_text,
             font_scale_percent,
@@ -1778,19 +2317,42 @@ fn draw_terminal_screen(
     } else {
         0xFF1A_22_2D
     };
-    draw_rect(memory, width, height, icon_x, icon_y, icon_w, icon_h, icon_bg);
-    draw_rect(memory, width, height, icon_x + 1, icon_y + 1, icon_w.saturating_sub(2), 1, panel_border);
-    draw_rect(memory, width, height, icon_x + 10, icon_y + 11, 6, 6, accent);
-    draw_rect(memory, width, height, icon_x + 20, icon_y + 11, 6, 6, accent);
-    draw_rect(memory, width, height, icon_x + 30, icon_y + 11, 6, 6, accent);
+    draw_apple_button(
+        memory,
+        width,
+        height,
+        icon_x,
+        icon_y,
+        icon_w,
+        icon_h,
+        icon_bg,
+        adjust_argb_rgb(icon_bg, -16),
+    );
+    let dot_size = (icon_h / 5).clamp(5, 9);
+    let dot_y = icon_y + (icon_h.saturating_sub(dot_size)) / 2;
+    let dot_start_x = icon_x + 10;
+    let dot_step = dot_size + 4;
+    draw_rounded_rect(memory, width, height, dot_start_x, dot_y, dot_size, dot_size, dot_size / 2, accent);
+    draw_rounded_rect(memory, width, height, dot_start_x + dot_step, dot_y, dot_size, dot_size, dot_size / 2, accent);
+    draw_rounded_rect(memory, width, height, dot_start_x + (dot_step * 2), dot_y, dot_size, dot_size, dot_size / 2, accent);
+    let button_text_scale = button_label_scale(width, height);
+    let cfg_w = text_width_with_style(
+        "CFG",
+        button_text_scale,
+        width,
+        height,
+        font_scale_percent,
+        letter_spacing,
+    );
+    let cfg_h = text_pixel_height(button_text_scale, width, height, font_scale_percent);
     draw_text_styled(
         memory,
         width,
         height,
         "CFG",
-        icon_x + 39,
-        icon_y + 10,
-        1,
+        icon_x + icon_w.saturating_sub(cfg_w + 8),
+        icon_y + (icon_h.saturating_sub(cfg_h)) / 2,
+        button_text_scale,
         text,
         font_scale_percent,
         letter_spacing,
@@ -1800,7 +2362,7 @@ fn draw_terminal_screen(
         memory,
         width,
         height,
-        "JDOS Terminal",
+        terminal.active_tab.title(),
         content_x + 14,
         panel_y + 16,
         2,
@@ -1848,22 +2410,32 @@ fn draw_terminal_screen(
         "NONE".to_string()
     };
 
-    let body_x = content_x + 12;
-    let body_y = panel_y + 64;
-    let body_w = content_w.saturating_sub(24);
+    let body_x = layout.body_x;
+    let body_y = layout.body_y;
+    let body_w = layout.body_w;
     let prompt_scale = 2;
     let prompt_effective_scale =
         effective_text_pixel_scale(prompt_scale, width, height, font_scale_percent);
-    let prompt_h = (8 * prompt_effective_scale) + 16;
-    let prompt_y = panel_y + panel_h.saturating_sub(prompt_h + 14);
-    let body_h = prompt_y.saturating_sub(body_y + 10);
+    let prompt_h = layout.prompt_h;
+    let prompt_y = layout.prompt_y;
+    let body_h = layout.body_h;
 
     draw_rect(memory, width, height, body_x, body_y, body_w, body_h, 0xFF0E_14_1D);
     draw_rect(memory, width, height, body_x, body_y, body_w, 1, panel_border);
 
     let key_chip_w = 104;
     let key_chip_x = body_x + body_w.saturating_sub(key_chip_w + 10);
-    draw_rect(memory, width, height, key_chip_x, body_y + 8, key_chip_w, 24, 0xFF1A_22_2D);
+    draw_apple_button(
+        memory,
+        width,
+        height,
+        key_chip_x,
+        body_y + 8,
+        key_chip_w,
+        24,
+        0xFF1A_22_2D,
+        0xFF0F_16_20,
+    );
     draw_text_styled(
         memory,
         width,
@@ -1877,100 +2449,377 @@ fn draw_terminal_screen(
         letter_spacing,
     );
 
-    let line_scale = 2;
-    let line_effective_scale =
-        effective_text_pixel_scale(line_scale, width, height, font_scale_percent);
-    let char_step = text_char_step_with_style(
-        line_scale,
-        width,
-        height,
-        font_scale_percent,
-        letter_spacing,
-    );
-    let max_chars = (body_w.saturating_sub(24) / char_step).max(8);
-    let mut wrapped = Vec::new();
-    for line in &terminal.lines {
-        wrapped.extend(wrap_line(line, max_chars));
-    }
+    match terminal.active_tab {
+        SidebarTab::Term => {
+            let line_scale = 2;
+            let line_effective_scale =
+                effective_text_pixel_scale(line_scale, width, height, font_scale_percent);
+            let char_step = text_char_step_with_style(
+                line_scale,
+                width,
+                height,
+                font_scale_percent,
+                letter_spacing,
+            );
+            let max_chars = (body_w.saturating_sub(24) / char_step).max(8);
+            let mut wrapped = Vec::new();
+            for line in &terminal.lines {
+                wrapped.extend(wrap_line(line, max_chars));
+            }
 
-    let line_step = (8 * line_effective_scale) + 3;
-    let max_visible = (body_h.saturating_sub(52) / line_step).max(1);
-    let max_offset = wrapped.len().saturating_sub(max_visible);
-    let offset = terminal.scrollback_offset.min(max_offset);
-    let start = wrapped.len().saturating_sub(max_visible + offset);
-    let end = (start + max_visible).min(wrapped.len());
-    for (i, line) in wrapped[start..end].iter().enumerate() {
-        draw_text_styled(
-            memory,
-            width,
-            height,
-            line,
-            body_x + 14,
-            body_y + 42 + (i * line_step),
-            line_scale,
-            text,
-            font_scale_percent,
-            letter_spacing,
-        );
-    }
+            let line_step = (8 * line_effective_scale) + 3;
+            let max_visible = (body_h.saturating_sub(52) / line_step).max(1);
+            let max_offset = wrapped.len().saturating_sub(max_visible);
+            let offset = terminal.scrollback_offset.min(max_offset);
+            let start = wrapped.len().saturating_sub(max_visible + offset);
+            let end = (start + max_visible).min(wrapped.len());
+            for (i, line) in wrapped[start..end].iter().enumerate() {
+                draw_text_styled(
+                    memory,
+                    width,
+                    height,
+                    line,
+                    body_x + 14,
+                    body_y + 42 + (i * line_step),
+                    line_scale,
+                    text,
+                    font_scale_percent,
+                    letter_spacing,
+                );
+            }
 
-    if max_offset > 0 {
-        let rail_x = body_x + body_w.saturating_sub(6);
-        let rail_y = body_y + 40;
-        let rail_h = body_h.saturating_sub(46).max(24);
-        draw_rect(memory, width, height, rail_x, rail_y, 2, rail_h, 0xFF1F_2E_3B);
-        let thumb_h = ((rail_h as f32) * (max_visible as f32 / wrapped.len() as f32)) as usize;
-        let thumb_h = thumb_h.max(10).min(rail_h);
-        let travel = rail_h.saturating_sub(thumb_h);
-        let thumb_y = rail_y + ((travel as f32) * (offset as f32 / max_offset as f32)) as usize;
-        draw_rect(memory, width, height, rail_x, thumb_y, 2, thumb_h, accent);
-    }
+            if max_offset > 0 {
+                let rail_x = body_x + body_w.saturating_sub(6);
+                let rail_y = body_y + 40;
+                let rail_h = body_h.saturating_sub(46).max(24);
+                draw_rect(memory, width, height, rail_x, rail_y, 2, rail_h, 0xFF1F_2E_3B);
+                let thumb_h = ((rail_h as f32) * (max_visible as f32 / wrapped.len() as f32)) as usize;
+                let thumb_h = thumb_h.max(10).min(rail_h);
+                let travel = rail_h.saturating_sub(thumb_h);
+                let thumb_y = rail_y + ((travel as f32) * (offset as f32 / max_offset as f32)) as usize;
+                draw_rect(memory, width, height, rail_x, thumb_y, 2, thumb_h, accent);
+            }
 
-    let prompt_prefix = format!("{} ", terminal.prompt_label());
-    let prompt = format!("{}{}", prompt_prefix, terminal.input);
-    draw_rect(
-        memory,
-        width,
-        height,
-        body_x,
-        prompt_y,
-        body_w,
-        prompt_h,
-        0xFF3A_3A_3C,
-    );
-    draw_text_styled(
-        memory,
-        width,
-        height,
-        &prompt,
-        body_x + 12,
-        prompt_y + 8,
-        prompt_scale,
-        accent,
-        font_scale_percent,
-        letter_spacing,
-    );
+            let prompt_prefix = format!("{} ", terminal.prompt_label());
+            let prompt = format!("{}{}", prompt_prefix, terminal.input);
+            draw_rect(
+                memory,
+                width,
+                height,
+                body_x,
+                prompt_y,
+                body_w,
+                prompt_h,
+                0xFF3A_3A_3C,
+            );
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                &prompt,
+                body_x + 12,
+                prompt_y + 8,
+                prompt_scale,
+                accent,
+                font_scale_percent,
+                letter_spacing,
+            );
 
-    // VSCode-style insertion caret at the current character index.
-    if (cycles / 24).is_multiple_of(2) {
-        let prefix_chars = prompt_prefix.chars().count();
-        let cursor_chars = terminal.cursor_pos.min(terminal.input.chars().count());
-        let caret_char_index = prefix_chars + cursor_chars;
-        let prompt_char_step = text_char_step_with_style(
-            prompt_scale,
-            width,
-            height,
-            font_scale_percent,
-            letter_spacing,
-        );
-        let caret_x = body_x + 12 + (caret_char_index * prompt_char_step);
-        let caret_y = prompt_y + 8;
-        let caret_h = (8 * prompt_effective_scale)
-            .min(prompt_h.saturating_sub(6))
-            .max(8);
-        let max_caret_x = body_x + body_w.saturating_sub(4);
-        if caret_x < max_caret_x {
-            draw_rect(memory, width, height, caret_x, caret_y, 2, caret_h, accent);
+            if (cycles / 24).is_multiple_of(2) {
+                let prefix_chars = prompt_prefix.chars().count();
+                let cursor_chars = terminal.cursor_pos.min(terminal.input.chars().count());
+                let caret_char_index = prefix_chars + cursor_chars;
+                let prompt_char_step = text_char_step_with_style(
+                    prompt_scale,
+                    width,
+                    height,
+                    font_scale_percent,
+                    letter_spacing,
+                );
+                let caret_x = body_x + 12 + (caret_char_index * prompt_char_step);
+                let caret_y = prompt_y + 8;
+                let caret_h = (8 * prompt_effective_scale)
+                    .min(prompt_h.saturating_sub(6))
+                    .max(8);
+                let max_caret_x = body_x + body_w.saturating_sub(4);
+                if caret_x < max_caret_x {
+                    draw_rect(memory, width, height, caret_x, caret_y, 2, caret_h, accent);
+                }
+            }
+        }
+        SidebarTab::System => {
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                "System Overview",
+                body_x + 14,
+                body_y + 44,
+                2,
+                text,
+                font_scale_percent,
+                letter_spacing,
+            );
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                &format!(
+                    "CPU {:02}% | Active Cores {}/{}",
+                    jdos_metrics.cpu_percent,
+                    jdos_metrics.cpu_active_cores,
+                    jdos_metrics.cpu_total_cores
+                ),
+                body_x + 14,
+                body_y + 78,
+                2,
+                dim,
+                font_scale_percent,
+                letter_spacing,
+            );
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                &format!("Cycles {}", cycles),
+                body_x + 14,
+                body_y + 106,
+                2,
+                dim,
+                font_scale_percent,
+                letter_spacing,
+            );
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                &format!(
+                    "Resolution {}",
+                    resolution_to_string(
+                        terminal.current_resolution.0,
+                        terminal.current_resolution.1
+                    )
+                ),
+                body_x + 14,
+                body_y + 134,
+                2,
+                dim,
+                font_scale_percent,
+                letter_spacing,
+            );
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                &format!(
+                    "RAM {:.1}/{:.1} GiB ({}%)",
+                    bytes_to_gib(jdos_metrics.ram_used_bytes),
+                    bytes_to_gib(jdos_metrics.ram_total_bytes),
+                    jdos_metrics.ram_percent()
+                ),
+                body_x + 14,
+                body_y + 162,
+                2,
+                dim,
+                font_scale_percent,
+                letter_spacing,
+            );
+
+            for (index, (label, bg)) in [
+                ("STATUS", 0xFF2A_39_4A),
+                ("RESTART", 0xFF5A_4B_29),
+                ("SHUTDOWN", 0xFF5A_2A_2A),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let (btn_x, btn_y, btn_w, btn_h) =
+                    terminal_system_button_rect(&layout, width, height, index);
+                let button_text_scale = button_label_scale(width, height);
+                draw_apple_button(
+                    memory,
+                    width,
+                    height,
+                    btn_x,
+                    btn_y,
+                    btn_w,
+                    btn_h,
+                    *bg,
+                    adjust_argb_rgb(*bg, -20),
+                );
+                let label_w = text_width_with_style(
+                    label,
+                    button_text_scale,
+                    width,
+                    height,
+                    font_scale_percent,
+                    letter_spacing,
+                );
+                let label_h = text_pixel_height(button_text_scale, width, height, font_scale_percent);
+                draw_text_styled(
+                    memory,
+                    width,
+                    height,
+                    label,
+                    btn_x + (btn_w.saturating_sub(label_w)) / 2,
+                    btn_y + (btn_h.saturating_sub(label_h)) / 2,
+                    button_text_scale,
+                    text,
+                    font_scale_percent,
+                    letter_spacing,
+                );
+            }
+
+            draw_rect(memory, width, height, body_x, prompt_y, body_w, prompt_h, 0xFF2B_34_40);
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                "Click STATUS, RESTART, or SHUTDOWN",
+                body_x + 12,
+                prompt_y + 10,
+                1,
+                accent,
+                font_scale_percent,
+                letter_spacing,
+            );
+        }
+        SidebarTab::Files => {
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                "File Browser",
+                body_x + 14,
+                body_y + 16,
+                2,
+                text,
+                font_scale_percent,
+                letter_spacing,
+            );
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                &format!("Current {}", terminal.cwd),
+                body_x + 14,
+                body_y + 44,
+                1,
+                dim,
+                font_scale_percent,
+                letter_spacing,
+            );
+
+            let can_go_up = terminal.cwd != "/";
+            let (up_x, up_y, up_w, up_h) = terminal_files_up_rect(&layout, width, height);
+            let up_bg = if can_go_up { 0xFF2A_39_4A } else { 0xFF1A_22_2D };
+            draw_apple_button(
+                memory,
+                width,
+                height,
+                up_x,
+                up_y,
+                up_w,
+                up_h,
+                up_bg,
+                adjust_argb_rgb(up_bg, -18),
+            );
+            let up_label = if can_go_up { "UP" } else { "ROOT" };
+            let button_text_scale = button_label_scale(width, height);
+            let up_w_text = text_width_with_style(
+                up_label,
+                button_text_scale,
+                width,
+                height,
+                font_scale_percent,
+                letter_spacing,
+            );
+            let up_h_text = text_pixel_height(button_text_scale, width, height, font_scale_percent);
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                up_label,
+                up_x + (up_w.saturating_sub(up_w_text)) / 2,
+                up_y + (up_h.saturating_sub(up_h_text)) / 2,
+                button_text_scale,
+                text,
+                font_scale_percent,
+                letter_spacing,
+            );
+
+            let (list_x, list_y, list_w, list_h) = terminal_files_list_rect(&layout, width, height);
+            draw_rect(memory, width, height, list_x, list_y, list_w, list_h, 0xFF0A_10_16);
+            draw_rect(memory, width, height, list_x, list_y, list_w, 1, panel_border);
+
+            let entries = terminal.fs.list_dir(&terminal.cwd).unwrap_or_default();
+            let max_rows = terminal_files_max_rows(&layout, width, height);
+            if entries.is_empty() {
+                draw_text_styled(
+                    memory,
+                    width,
+                    height,
+                    "(empty)",
+                    list_x + 8,
+                    list_y + 8,
+                    1,
+                    dim,
+                    font_scale_percent,
+                    letter_spacing,
+                );
+            } else {
+                for (index, item) in entries.iter().take(max_rows).enumerate() {
+                    let (row_x, row_y, row_w, row_h) =
+                        terminal_files_row_rect(&layout, width, height, index);
+                    let row_bg = if item.ends_with('/') { 0xFF19_2B_38 } else { 0xFF13_1E_29 };
+                    draw_rect(memory, width, height, row_x, row_y, row_w, row_h, row_bg);
+                    let label = if item.ends_with('/') {
+                        format!("[D] {}", item.trim_end_matches('/'))
+                    } else {
+                        format!("[F] {}", item)
+                    };
+                    draw_text_styled(
+                        memory,
+                        width,
+                        height,
+                        &label,
+                        row_x + 8,
+                        row_y + 8,
+                        1,
+                        text,
+                        font_scale_percent,
+                        letter_spacing,
+                    );
+                }
+                if entries.len() > max_rows {
+                    draw_text_styled(
+                        memory,
+                        width,
+                        height,
+                        &format!("... {} more", entries.len() - max_rows),
+                        list_x + 8,
+                        list_y + list_h.saturating_sub(18),
+                        1,
+                        dim,
+                        font_scale_percent,
+                        letter_spacing,
+                    );
+                }
+            }
+
+            draw_rect(memory, width, height, body_x, prompt_y, body_w, prompt_h, 0xFF2B_34_40);
+            draw_text_styled(
+                memory,
+                width,
+                height,
+                "Click folder to enter. Click file to prepare CAT command.",
+                body_x + 12,
+                prompt_y + 10,
+                1,
+                accent,
+                font_scale_percent,
+                letter_spacing,
+            );
         }
     }
 
@@ -2031,17 +2880,36 @@ fn draw_terminal_screen(
             font_scale_percent,
             letter_spacing,
         );
-        let close_x = overlay_x + overlay_w.saturating_sub(32);
-        let close_y = overlay_y + 8;
-        draw_rect(memory, width, height, close_x, close_y, 22, 18, 0xFF2B_3B_4D);
+        let (close_x, close_y, close_w, close_h) =
+            terminal_settings_close_rect(width, height, overlay_x, overlay_y, overlay_w);
+        draw_apple_button(
+            memory,
+            width,
+            height,
+            close_x,
+            close_y,
+            close_w,
+            close_h,
+            0xFF2B_3B_4D,
+            0xFF1F_2E_3B,
+        );
+        let close_scale = button_label_scale(width, height);
+        let close_h_text = text_pixel_height(close_scale, width, height, font_scale_percent);
         draw_text_styled(
             memory,
             width,
             height,
             "X",
-            close_x + 7,
-            close_y + 4,
-            1,
+            close_x + (close_w.saturating_sub(text_width_with_style(
+                "X",
+                close_scale,
+                width,
+                height,
+                font_scale_percent,
+                letter_spacing,
+            ))) / 2,
+            close_y + (close_h.saturating_sub(close_h_text)) / 2,
+            close_scale,
             text,
             font_scale_percent,
             letter_spacing,
@@ -2049,6 +2917,8 @@ fn draw_terminal_screen(
 
         let slider_x = overlay_x + 22;
         let slider_w = overlay_w.saturating_sub(44);
+        let ui_scale = terminal_button_scale(width, height);
+        let slider_h = 10 + (ui_scale.saturating_sub(1) * 4);
         let font_y = overlay_y + 88;
         let spacing_y = overlay_y + 142;
         let font_norm = ((terminal.ui_font_scale_percent.saturating_sub(UI_FONT_SCALE_MIN)) as f32
@@ -2070,15 +2940,26 @@ fn draw_terminal_screen(
             font_scale_percent,
             letter_spacing,
         );
-        draw_rect(memory, width, height, slider_x, font_y, slider_w, 10, 0xFF2A_39_4A);
-        draw_rect(
+        draw_rounded_rect(
+            memory,
+            width,
+            height,
+            slider_x,
+            font_y,
+            slider_w,
+            slider_h,
+            slider_h / 2,
+            0xFF2A_39_4A,
+        );
+        draw_rounded_rect(
             memory,
             width,
             height,
             slider_x,
             font_y,
             ((slider_w as f32) * font_norm) as usize,
-            10,
+            slider_h,
+            slider_h / 2,
             accent,
         );
 
@@ -2094,15 +2975,26 @@ fn draw_terminal_screen(
             font_scale_percent,
             letter_spacing,
         );
-        draw_rect(memory, width, height, slider_x, spacing_y, slider_w, 10, 0xFF2A_39_4A);
-        draw_rect(
+        draw_rounded_rect(
+            memory,
+            width,
+            height,
+            slider_x,
+            spacing_y,
+            slider_w,
+            slider_h,
+            slider_h / 2,
+            0xFF2A_39_4A,
+        );
+        draw_rounded_rect(
             memory,
             width,
             height,
             slider_x,
             spacing_y,
             ((slider_w as f32) * spacing_norm) as usize,
-            10,
+            slider_h,
+            slider_h / 2,
             accent,
         );
 
@@ -2229,9 +3121,21 @@ fn main() {
     let mut pending_shutdown = false;
     let mut pending_restart = false;
     let mut pending_suspend: Option<std::process::Child> = None;
+    let mut doom_focus_hint_shown = false;
     let mut left_hold_frames: usize = 0;
     let mut right_hold_frames: usize = 0;
     let mut mouse_left_prev = false;
+    let mut jdos_metrics = sample_jdos_metrics(
+        0,
+        &terminal,
+        display_width,
+        display_height,
+        guest_os.len(),
+    );
+    let mut cpu_load_last_refresh = Instant::now();
+    let mut cpu_busy_frame_accum = Duration::ZERO;
+    let mut cpu_busy_frame_samples: u32 = 0;
+    cpu.memory[SYS_INFO_OFFSET] = jdos_metrics.cpu_percent;
 
     // VM Monitor GUI Loop
     let mut cycles = 0;
@@ -2239,6 +3143,9 @@ fn main() {
         cycles += 1;
         cpu.memory[KBD_OFFSET + 1] = 0;
         terminal.key_down = false;
+        let frame_busy_start = Instant::now();
+        cpu.memory[SYS_INFO_OFFSET] = jdos_metrics.cpu_percent;
+
         let shift_down = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
 
         let splash_done = splash_start.elapsed() >= SPLASH_DURATION;
@@ -2255,71 +3162,80 @@ fn main() {
                     .min(display_height.saturating_sub(1)),
             )
         });
-                let mouse_wheel = window.get_scroll_wheel();
+        let mouse_wheel = window.get_scroll_wheel();
 
         if splash_done {
-                if let Some((_wheel_x, wheel_y)) = mouse_wheel {
-                    if !terminal.ui_settings_open && wheel_y.abs() > 0.01 {
-                        let step = (wheel_y.abs().round() as usize).max(1) * 3;
-                        if wheel_y > 0.0 {
-                            terminal.scrollback_offset = terminal.scrollback_offset.saturating_add(step);
-                        } else {
-                            terminal.scrollback_offset = terminal.scrollback_offset.saturating_sub(step);
-                        }
+            if let Some((_wheel_x, wheel_y)) = mouse_wheel {
+                if terminal.active_tab == SidebarTab::Term
+                    && !terminal.ui_settings_open
+                    && wheel_y.abs() > 0.01
+                {
+                    let step = (wheel_y.abs().round() as usize).max(1) * 3;
+                    if wheel_y > 0.0 {
+                        terminal.scrollback_offset = terminal.scrollback_offset.saturating_add(step);
+                    } else {
+                        terminal.scrollback_offset = terminal.scrollback_offset.saturating_sub(step);
                     }
                 }
+            }
 
-                if mouse_left_down && !mouse_left_prev {
-                    if let Some((mx, my)) = mouse_pos_render {
-                        let (panel_x, panel_y, panel_w, panel_h) =
-                            terminal_panel_rect(display_width, display_height);
-                        let sidebar_w = panel_w.clamp(88, 108);
-                        let content_x = panel_x + sidebar_w + 10;
-                        let content_w = panel_w.saturating_sub(sidebar_w + 20);
-                        let body_x = content_x + 12;
-                        let body_w = content_w.saturating_sub(24);
-                        let prompt_scale = 2;
-                        let prompt_effective_scale = effective_text_pixel_scale(
-                            prompt_scale,
-                            display_width,
-                            display_height,
-                            terminal.ui_font_scale_percent,
-                        );
-                        let prompt_h = (8 * prompt_effective_scale) + 16;
-                        let prompt_y = panel_y + panel_h.saturating_sub(prompt_h + 14);
-                        let prompt_char_step = text_char_step_with_style(
-                            prompt_scale,
-                            display_width,
-                            display_height,
-                            terminal.ui_font_scale_percent,
-                            terminal.ui_letter_spacing,
-                        );
+            if mouse_left_down && !mouse_left_prev {
+                if let Some((mx, my)) = mouse_pos_render {
+                    let layout = terminal_layout(
+                        display_width,
+                        display_height,
+                        terminal.ui_font_scale_percent,
+                    );
+                    let prompt_char_step = text_char_step_with_style(
+                        2,
+                        display_width,
+                        display_height,
+                        terminal.ui_font_scale_percent,
+                        terminal.ui_letter_spacing,
+                    );
 
-                        let (icon_x, icon_y, icon_w, icon_h) =
-                            terminal_settings_icon_rect(display_width, display_height);
+                    let (icon_x, icon_y, icon_w, icon_h) =
+                        terminal_settings_icon_rect(display_width, display_height);
 
-                        if point_in_rect(mx, my, icon_x, icon_y, icon_w, icon_h) {
-                            terminal.ui_settings_open = !terminal.ui_settings_open;
-                        } else if terminal.ui_settings_open {
+                    if point_in_rect(mx, my, icon_x, icon_y, icon_w, icon_h) {
+                        terminal.ui_settings_open = !terminal.ui_settings_open;
+                    } else {
+                        let mut tab_clicked = false;
+                        for (index, tab) in SidebarTab::all().iter().enumerate() {
+                            let (tab_x, tab_y, tab_w, tab_h) = terminal_sidebar_tab_rect(&layout, index);
+                            if point_in_rect(mx, my, tab_x, tab_y, tab_w, tab_h) {
+                                terminal.active_tab = *tab;
+                                terminal.ui_settings_open = false;
+                                tab_clicked = true;
+                                break;
+                            }
+                        }
+
+                        if !tab_clicked && terminal.ui_settings_open {
                             let (overlay_x, overlay_y, overlay_w, overlay_h) =
                                 terminal_settings_overlay_rect(
                                     display_width,
                                     display_height,
                                     terminal.ui_settings_anim,
                                 );
-                            let close_x = overlay_x + overlay_w.saturating_sub(32);
-                            let close_y = overlay_y + 8;
-                            let close_w = 22;
-                            let close_h = 18;
+                            let ui_scale = terminal_button_scale(display_width, display_height);
+                            let (close_x, close_y, close_w, close_h) = terminal_settings_close_rect(
+                                display_width,
+                                display_height,
+                                overlay_x,
+                                overlay_y,
+                                overlay_w,
+                            );
                             let slider_x = overlay_x + 22;
                             let slider_w = overlay_w.saturating_sub(44);
                             let font_y = overlay_y + 88;
                             let spacing_y = overlay_y + 142;
+                            let slider_h = 10 + (ui_scale.saturating_sub(1) * 4);
                             let mut changed = false;
 
                             if point_in_rect(mx, my, close_x, close_y, close_w, close_h) {
                                 terminal.ui_settings_open = false;
-                            } else if point_in_rect(mx, my, slider_x, font_y, slider_w, 10) {
+                            } else if point_in_rect(mx, my, slider_x, font_y, slider_w, slider_h) {
                                 let ratio = (mx.saturating_sub(slider_x) as f32
                                     / slider_w.max(1) as f32)
                                     .clamp(0.0, 1.0);
@@ -2330,7 +3246,7 @@ fn main() {
                                     terminal.ui_font_scale_percent = next;
                                     changed = true;
                                 }
-                            } else if point_in_rect(mx, my, slider_x, spacing_y, slider_w, 10) {
+                            } else if point_in_rect(mx, my, slider_x, spacing_y, slider_w, slider_h) {
                                 let ratio = (mx.saturating_sub(slider_x) as f32
                                     / slider_w.max(1) as f32)
                                     .clamp(0.0, 1.0);
@@ -2348,20 +3264,99 @@ fn main() {
                             if changed {
                                 persist_display_settings_or_report(&mut terminal);
                             }
-                        } else if point_in_rect(mx, my, body_x, prompt_y, body_w, prompt_h) {
-                            let prompt_prefix = format!("{} ", terminal.prompt_label());
-                            let prefix_chars = prompt_prefix.chars().count();
-                            let input_chars = terminal.input.chars().count();
-                            let rel_x = mx.saturating_sub(body_x + 12);
-                            let char_index = rel_x / prompt_char_step.max(1);
-                            terminal.cursor_pos =
-                                char_index.saturating_sub(prefix_chars).min(input_chars);
-                            terminal.history_cursor = None;
+                        } else if !tab_clicked {
+                            match terminal.active_tab {
+                                SidebarTab::Term => {
+                                    if point_in_rect(
+                                        mx,
+                                        my,
+                                        layout.body_x,
+                                        layout.prompt_y,
+                                        layout.body_w,
+                                        layout.prompt_h,
+                                    ) {
+                                        let prompt_prefix = format!("{} ", terminal.prompt_label());
+                                        let prefix_chars = prompt_prefix.chars().count();
+                                        let input_chars = terminal.input.chars().count();
+                                        let rel_x = mx.saturating_sub(layout.body_x + 12);
+                                        let char_index = rel_x / prompt_char_step.max(1);
+                                        terminal.cursor_pos =
+                                            char_index.saturating_sub(prefix_chars).min(input_chars);
+                                        terminal.history_cursor = None;
+                                    }
+                                }
+                                SidebarTab::System => {
+                                    for (index, command) in ["status", "restart", "shutdown"]
+                                        .iter()
+                                        .enumerate()
+                                    {
+                                        let (btn_x, btn_y, btn_w, btn_h) =
+                                            terminal_system_button_rect(
+                                                &layout,
+                                                display_width,
+                                                display_height,
+                                                index,
+                                            );
+                                        if point_in_rect(mx, my, btn_x, btn_y, btn_w, btn_h) {
+                                            let action = execute_command(
+                                                &mut terminal,
+                                                command,
+                                                cycles,
+                                                &jdos_metrics,
+                                            );
+                                            apply_shell_action(
+                                                action,
+                                                &mut pending_resolution,
+                                                &mut pending_shutdown,
+                                                &mut pending_restart,
+                                                &mut pending_suspend,
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                                SidebarTab::Files => {
+                                    let (up_x, up_y, up_w, up_h) =
+                                        terminal_files_up_rect(&layout, display_width, display_height);
+                                    if point_in_rect(mx, my, up_x, up_y, up_w, up_h)
+                                        && terminal.cwd != "/"
+                                    {
+                                        terminal.cwd = VirtualFs::parent_of(&terminal.cwd);
+                                    } else {
+                                        let entries = terminal.fs.list_dir(&terminal.cwd).unwrap_or_default();
+                                        let max_rows =
+                                            terminal_files_max_rows(&layout, display_width, display_height);
+                                        for (index, item) in entries.iter().take(max_rows).enumerate() {
+                                            let (row_x, row_y, row_w, row_h) =
+                                                terminal_files_row_rect(
+                                                    &layout,
+                                                    display_width,
+                                                    display_height,
+                                                    index,
+                                                );
+                                            if point_in_rect(mx, my, row_x, row_y, row_w, row_h) {
+                                                if item.ends_with('/') {
+                                                    terminal.cwd = VirtualFs::normalize_path(
+                                                        &terminal.cwd,
+                                                        item.trim_end_matches('/'),
+                                                    );
+                                                } else {
+                                                    terminal.input = format!("cat {}", item);
+                                                    terminal.cursor_pos = terminal.input.chars().count();
+                                                    terminal.history_cursor = None;
+                                                    terminal.active_tab = SidebarTab::Term;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-
+        }
             // Capture keyboard input
             for key in window.get_keys_pressed(minifb::KeyRepeat::No) {
                 let ascii = key_to_ascii(key, shift_down);
@@ -2412,6 +3407,10 @@ fn main() {
                     continue;
                 }
 
+                if terminal.active_tab != SidebarTab::Term {
+                    continue;
+                }
+
                 match key {
                 Key::Enter => {
                     let command = terminal.input.clone();
@@ -2427,23 +3426,14 @@ fn main() {
                             terminal.command_history.drain(0..trim);
                         }
                     }
-                    let cpu_load = cpu.memory[SYS_INFO_OFFSET];
-                    let action = execute_command(&mut terminal, &command, cycles, cpu_load);
-                    match action {
-                        ShellAction::SetResolution(w, h) => {
-                            pending_resolution = Some((w, h));
-                        }
-                        ShellAction::Shutdown => {
-                            pending_shutdown = true;
-                        }
-                        ShellAction::Restart => {
-                            pending_restart = true;
-                        }
-                        ShellAction::RunAndSuspend(child) => {
-                            pending_suspend = Some(child);
-                        }
-                        ShellAction::None => {}
-                    }
+                    let action = execute_command(&mut terminal, &command, cycles, &jdos_metrics);
+                    apply_shell_action(
+                        action,
+                        &mut pending_resolution,
+                        &mut pending_shutdown,
+                        &mut pending_restart,
+                        &mut pending_suspend,
+                    );
                 }
                 Key::Backspace => {
                     if terminal.cursor_pos > 0 {
@@ -2502,7 +3492,7 @@ fn main() {
             } // end match key
             } // end for key
 
-            if splash_done && !terminal.ui_settings_open {
+            if splash_done && !terminal.ui_settings_open && terminal.active_tab == SidebarTab::Term {
                 if window.is_key_down(Key::Left) {
                     left_hold_frames = left_hold_frames.saturating_add(1);
                     if left_hold_frames > CURSOR_HOLD_DELAY_FRAMES
@@ -2556,23 +3546,25 @@ fn main() {
                     window.set_target_fps(60);
                     terminal.input.clear();
                     terminal.cursor_pos = 0;
+                    doom_focus_hint_shown = false;
                     push_terminal_line(&mut terminal, "Game closed. Resumed OS.");
                 }
                 Ok(None) => {
                     // Game is still running
                     window.set_target_fps(10); // Throttle JDOS to save resources
-                    buffer.fill(0); // Fill screen with black
-                    
-                    window
-                        .update_with_buffer(&buffer, host_width, host_height)
-                        .expect("Failed to render suspended buffer");
-                    
+                    if !doom_focus_hint_shown {
+                        push_terminal_line(
+                            &mut terminal,
+                            "DOOM is running in a separate window. If hidden, press Cmd+Tab and select Rusty Doom.",
+                        );
+                        doom_focus_hint_shown = true;
+                    }
                     pending_suspend = Some(child);
-                    continue;
                 }
                 Err(e) => {
                     push_terminal_line(&mut terminal, &format!("Wait error: {}", e));
                     window.set_target_fps(60);
+                    doom_focus_hint_shown = false;
                 }
             }
         }
@@ -2599,10 +3591,6 @@ fn main() {
             pending_resolution = None;
             continue;
         }
-
-        // Update System Info (Simulated CPU load)
-        let cpu_load = (cycles % 100) as u8;
-        cpu.memory[SYS_INFO_OFFSET] = cpu_load;
 
         if let Some((new_w, new_h)) = pending_resolution.take() {
             display_width = new_w;
@@ -2648,6 +3636,7 @@ fn main() {
                 display_height,
                 cycles,
                 header_load_progress,
+                &jdos_metrics,
                 &terminal,
             );
         }
@@ -2675,6 +3664,26 @@ fn main() {
             }
         }
         
+        let frame_busy = frame_busy_start.elapsed();
+        cpu_busy_frame_accum = cpu_busy_frame_accum.saturating_add(frame_busy);
+        cpu_busy_frame_samples = cpu_busy_frame_samples.saturating_add(1);
+
+        if cpu_load_last_refresh.elapsed() >= CPU_USAGE_SAMPLE_INTERVAL && cpu_busy_frame_samples > 0 {
+            let avg_busy = average_duration(cpu_busy_frame_accum, cpu_busy_frame_samples);
+            let cpu_percent = jdos_cpu_percent_from_busy_frame(avg_busy);
+            jdos_metrics = sample_jdos_metrics(
+                cpu_percent,
+                &terminal,
+                display_width,
+                display_height,
+                guest_os.len(),
+            );
+            cpu.memory[SYS_INFO_OFFSET] = jdos_metrics.cpu_percent;
+            cpu_busy_frame_accum = Duration::ZERO;
+            cpu_busy_frame_samples = 0;
+            cpu_load_last_refresh = Instant::now();
+        }
+
         window
             .update_with_buffer(&buffer, host_width, host_height)
             .unwrap();

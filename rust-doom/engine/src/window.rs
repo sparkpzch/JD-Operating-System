@@ -45,7 +45,8 @@ impl Window {
     pub fn draw(&self) -> Frame {
         self.kickstart_macos_window();
         let mut frame = self.display.draw();
-        frame.clear_all_srgb((0.06, 0.07, 0.09, 0.0), 1.0, 0);
+        // Keep alpha fully opaque to avoid compositor-side black/transparent presentation issues.
+        frame.clear_all_srgb((0.06, 0.07, 0.09, 1.0), 1.0, 0);
         frame
     }
 

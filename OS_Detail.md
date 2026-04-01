@@ -12,7 +12,7 @@
   - Keyboard offset: Map dynamically based on MEMORY_SIZE (-0x100)
   - Keyboard layout: byte 0 = ASCII, byte 1 = key-down flag
   - System info offset: Map dynamically based on MEMORY_SIZE (-0x80)
-  - System info byte 0 = simulated CPU load (0-99)
+  - System info byte 0 = JDOS virtual CPU usage percent (0-100), sampled every 2 seconds
 - Boot flow:
   - Splash screen displays JDOS for 3 seconds
   - Splash uses a minimal macOS-like progress bar without loading text
@@ -20,13 +20,20 @@
 - Main screen design:
   - Modern dark glass-like terminal shell with vertical left tabs
   - Window-style terminal panel with sidebar navigation and compact status chips
+  - Button styling: rounded, Apple-inspired controls with glossy highlight and larger Retina hit targets
   - Persistent prompt: user:path$ (Unix-style)
   - Keyboard shortcuts: Up/Down arrow navigate command history
   - Mouse support:
+    - Click TERM/SYSTEM/FILES sidebar tabs to switch active workspace view
     - Click prompt line to place the caret at a character position
     - Scroll wheel to browse terminal scrollback history
     - Click CFG icon to open/close settings
     - Click sliders in settings panel to adjust font scale and letter spacing
+    - SYSTEM tab exposes clickable STATUS, RESTART, and SHUTDOWN action buttons
+    - FILES tab exposes clickable directory rows and file rows (file click preloads CAT command)
+  - SYSTEM metrics:
+    - JDOS virtual CPU average usage percent plus active cores count (active/total, virtual cores)
+    - JDOS RAM usage shown as used/total GiB and percent based on VM memory regions
   - Input behavior: lowercase by default, Shift for uppercase and symbols
   - UI font: JetBrains Mono (loaded from common macOS paths or local assets/fonts/JetBrainsMono-Regular.ttf)
   - Retina behavior: text and caret auto-scale with HiDPI downscaling to stay readable
@@ -44,7 +51,7 @@
   - Filesystem: PWD, LS, CD, MKDIR, TOUCH, CAT, WRITE, RM, CP, MV
   - Display: RESOLUTION <set/add/remove/list/reset> <WxH>
   - UI: SETTINGS command is deprecated (use CFG icon)
-  - Game: DOOM run (real rust-doom process from third_party/rust-doom)
+  - Game: DOOM run (real rust-doom process from rust-doom/)
   - Notes:
     - This is a virtual in-memory shell environment, not full macOS command parity
     - RM protects /, /home, and /home/jdos from deletion
@@ -55,7 +62,9 @@
     - CFG icon opens typography overlay; Up/Down adjusts font size and Left/Right adjusts letter spacing
     - Typography settings persist to .jdos_display_settings.json and restore on next launch
     - DOOM run launches the third-party rust-doom binary only (the old internal JDOS DOOM renderer is removed)
-    - After launch, JDOS performs a handoff and closes its own window so rust-doom becomes the active game window
-    - DOOM run auto-downloads a shareware doom1.wad fallback into third_party/rust-doom if no IWAD is found
-    - You can override IWAD path with environment variable DOOM_WAD
-    - DOOM subprocess stdio is detached, so logs do not print into VS Code terminal; status is shown in JDOS terminal
+    - JDOS remains open while rust-doom runs and shows a status hint instead of forcing a black suspended screen
+    - On macOS, JDOS attempts to focus the Rusty Doom window after launch
+    - DOOM run auto-downloads a shareware doom1.wad fallback into rust-doom/ if no IWAD is found
+    - You can override IWAD path with environment variable DOOM_WAD (or DOOM_IWAD)
+    - You can override launch resolution with JDOS_DOOM_RESOLUTION=<WxH> (for example 1600x900)
+    - DOOM subprocess stdio is inherited, so logs are visible when launched from a terminal session
